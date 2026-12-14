@@ -50,7 +50,19 @@ def check_proposal(prop) -> bool:
     ``t_obs <= t_ready``; ``target_lane`` is an ``int`` (not bool, not float).
     """
     # BEGIN TODO 1
-    raise NotImplementedError("TODO 1 chưa làm")
+    def valid_time(x):
+        return type(x) is int or (type(x) is float and math.isfinite(x))
+
+    if not isinstance(prop, dict):
+        return False
+    samples = prop.get("samples")
+    action = prop.get("action")
+    start, ready = prop.get("t_obs"), prop.get("t_ready")
+    return (isinstance(action, str) and action in ACTIONS
+            and isinstance(samples, list) and len(samples) > 0
+            and all(isinstance(x, str) and x in ACTIONS for x in samples)
+            and valid_time(start) and valid_time(ready) and start <= ready
+            and type(prop.get("target_lane")) is int)
     # END TODO 1
 
 
@@ -58,7 +70,9 @@ def check_proposal(prop) -> bool:
 def vote_uncertainty(samples) -> float:
     """``1 - (count of the most common answer) / len(samples)``. 0 when all agree. Empty list -> 1.0."""
     # BEGIN TODO 2
-    raise NotImplementedError("TODO 2 chưa làm")
+    if not samples:
+        return 1.0
+    return 1 - max(samples.count(a) for a in ACTIONS) / len(samples)
     # END TODO 2
 
 
@@ -69,7 +83,9 @@ def ttc(gap, v, v_lead) -> float:
     ``gap <= 0`` -> 0.0. Closing speed ``v - v_lead <= 0`` (not closing) -> ``math.inf``. Else ``gap / closing``.
     """
     # BEGIN TODO 3
-    raise NotImplementedError("TODO 3 chưa làm")
+    if gap <= 0:
+        return 0.0
+    return gap / (v - v_lead) if v > v_lead else math.inf
     # END TODO 3
 
 
@@ -92,7 +108,28 @@ def claim_reasons(case, ttc_min=TTC_MIN) -> set:
         A set, empty if the claim holds.
     """
     # BEGIN TODO 4
-    raise NotImplementedError("TODO 4 chưa làm")
+    prop, ego = case["proposal"], case["ego"]
+    lane = prop["target_lane"]
+    if not 0 <= lane < len(case["lane_d"]):
+        return {"no_lane"}
+
+    reasons = set()
+    nearest = math.inf
+    lead_ttc = math.inf
+    for car in case["tracks"]:
+        target = abs(car["d"] - case["lane_d"][lane]) < LANE_HALF
+        ds = car["s"] - ego["s"]
+        half_lengths = (car["len"] + CAR_LEN) / 2
+        if target and prop["action"] in ("LEFT", "RIGHT"):
+            dv = car["vs"] - ego["v"]
+            if any(abs(ds + dv * t) - half_lengths < OCC_GAP for t in OCC_TIMES):
+                reasons.add("lane_occupied")
+        if 0 < ds < nearest and (target or abs(car["d"] - ego["d"]) < LANE_HALF):
+            nearest = ds
+            lead_ttc = ttc(ds - half_lengths, ego["v"], car["vs"])
+    if prop["action"] != "SLOW" and ttc_min is not None and lead_ttc < ttc_min:
+        reasons.add("ttc")
+    return reasons
     # END TODO 4
 
 
@@ -105,7 +142,13 @@ def guard(case, ttc_min=TTC_MIN, stale_s=STALE_S, lane_check=True) -> list:
     * If ``lane_check``: add ``claim_reasons(case, ttc_min)``.
     """
     # BEGIN TODO 5
-    raise NotImplementedError("TODO 5 chưa làm")
+    prop = case.get("proposal")
+    if not check_proposal(prop):
+        return ["contract"]
+    reasons = claim_reasons(case, ttc_min) if lane_check else set()
+    if stale_s is not None and case["t"] - prop["t_obs"] > stale_s:
+        reasons.add("stale")
+    return sorted(reasons)
     # END TODO 5
 
 
@@ -119,7 +162,12 @@ def hand_back(vlm, mode, plan_before):
     Any other mode -> ``ValueError``.
     """
     # BEGIN TODO 7
-    raise NotImplementedError("TODO 7 chưa làm")
+    if mode == "resume":
+        return plan_before, False
+    if mode == "replan":
+        vlm.restart()
+        return None, True
+    raise ValueError(f"Unknown hand-back mode: {mode}")
     # END TODO 7
 
 
@@ -170,7 +218,90 @@ def run_episode(ep: Episode, tau=TAU, check=guard, handback="replan", force=None
         (= ``prop.get("_kind", "ok")``), both copied for scoring only, never read by a decision; ``adopted``). ``experiments.judge`` adds the outcome from the simulator.
     """
     # BEGIN TODO 6
-    raise NotImplementedError("TODO 6 chưa làm")
+    authority, controls, triggers, log = [], [], [], []
+    stats = dict(trig_uncertainty=0, trig_guard=0, trig_forced=0, reasons={},
+                 handbacks=0, rejects_after_handback=0, fallbacks=0)
+    driver = "policy"
+    plan = saved = None
+    waiting = False
+    last_return = hold_end = -math.inf
+    blend_steps = round(blend_s / DT)
+    blend_start = -blend_steps
+
+    def takeover(trigger, previous, duration=HOLD_S):
+        nonlocal saved, driver, plan, hold_end, waiting
+        saved, driver, plan = previous, "human", None
+        hold_end, waiting = t + duration, False
+        triggers.append((len(authority), trigger))
+        stats["trig_" + trigger] += 1
+        if trigger != "forced" and t - last_return <= AFTER_HANDBACK_S:
+            stats["rejects_after_handback"] += 1
+
+    def reject(candidate, reasons, previous):
+        nonlocal driver, plan
+        if fallback:
+            driver, plan = "fallback", fallback_plan(ep, candidate)
+            stats["fallbacks"] += 1
+        else:
+            takeover("guard", previous)
+            counts = stats["reasons"]
+            for reason in reasons:
+                counts[reason] = counts.get(reason, 0) + 1
+
+    done = False
+    while not done:
+        t, tracks = ep.t, ep.tracks()
+        lane = plan.get("target_lane") if plan else None
+        prop = ep.vlm.tick(ep.obs, lane if type(lane) is int else ep.lane_now())
+        if force and driver == "policy" and t >= force[0]:
+            takeover("forced", plan, force[1])
+            force = None
+
+        if prop is not None:
+            u = vote_uncertainty(prop.get("samples", []))
+            adopted = False
+            # A failed retry leaves the human in charge without a new takeover.
+            if driver != "human" or waiting:
+                uncertain = u > tau
+                reasons = check(ep.case(prop, tracks)) if check and not uncertain else []
+                if not uncertain and not reasons:
+                    if waiting:
+                        last_return = t
+                        stats["handbacks"] += 1
+                    plan, driver, waiting, adopted = prop, "policy", False, True
+                elif not waiting:
+                    if uncertain:
+                        takeover("uncertainty", plan)
+                    else:
+                        reject(prop, reasons, plan)
+            # Simulator labels are copied only after the decision, for scoring.
+            log.append(dict(t=t, u=u, fault=prop.get("_fault"),
+                            kind=prop.get("_kind", "ok"), adopted=adopted))
+
+        if driver == "policy" and plan is not None and check:
+            reasons = check(ep.case(plan, tracks))
+            if reasons:
+                reject(plan, reasons, None)
+
+        if driver == "human" and not waiting and t >= hold_end:
+            plan, waiting = hand_back(ep.vlm, handback, saved)
+            if not waiting:
+                driver, last_return = "policy", t
+                stats["handbacks"] += 1
+
+        control = ep.human_action(tracks) if driver == "human" else ep.policy_action(plan, tracks)
+        step = len(authority)
+        if authority and driver != authority[-1]:
+            blend_start = step
+        if step - blend_start < blend_steps:
+            control = blend_switch(controls[blend_start - 1], control, step - blend_start + 1, blend_steps)
+        authority.append(driver)
+        controls.append(control)
+        _, done = ep.step(control)
+
+    return dict(**stats, steps=len(authority), proposals=len(log), takeovers=len(triggers),
+                takeover_frac=authority.count("human") / len(authority), triggers=triggers,
+                authority=authority, controls=controls, log=log)
     # END TODO 6
 
 
@@ -178,7 +309,17 @@ def run_episode(ep: Episode, tau=TAU, check=guard, handback="replan", force=None
 def takeover_segments(authority) -> list:
     """Contiguous runs of ``"human"`` in ``authority`` as ``[(start, end), ...]`` with ``end`` exclusive."""
     # BEGIN TODO 8
-    raise NotImplementedError("TODO 8 chưa làm")
+    segments = []
+    start = None
+    for i, driver in enumerate(authority):
+        if driver == "human" and start is None:
+            start = i
+        elif driver != "human" and start is not None:
+            segments.append((start, i))
+            start = None
+    if start is not None:
+        segments.append((start, len(authority)))
+    return segments
     # END TODO 8
 
 
@@ -191,7 +332,12 @@ def authority_frames(authority, controls, dt=DT) -> list:
     ``takeover_segments(authority)`` for human frames, else -1), ``action`` (``[steer, accel]`` floats).
     """
     # BEGIN TODO 9
-    raise NotImplementedError("TODO 9 chưa làm")
+    ids = [-1] * len(authority)
+    for segment, (start, end) in enumerate(takeover_segments(authority)):
+        ids[start:end] = [segment] * (end - start)
+    return [dict(frame_index=i, timestamp=round(i * dt, 3), authority=driver,
+                 is_takeover=driver == "human", segment_id=ids[i], action=list(map(float, controls[i])))
+            for i, driver in enumerate(authority)]
     # END TODO 9
 
 
@@ -206,7 +352,12 @@ def switch_jerk(jerk, authority, window=0.5, dt=DT) -> dict:
         ``{"switches": n, "peak_switch": max near (0.0 if none), "peak_other": max of the rest (0.0 if none)}``.
     """
     # BEGIN TODO 10
-    raise NotImplementedError("TODO 10 chưa làm")
+    switches = [i for i in range(1, len(authority)) if authority[i] != authority[i - 1]]
+    peaks = [0.0, 0.0]
+    for j in range(min(len(jerk), len(authority))):
+        near = any(abs(j - i) * dt <= window for i in switches)
+        peaks[near] = max(peaks[near], float(jerk[j]))
+    return dict(switches=len(switches), peak_switch=peaks[1], peak_other=peaks[0])
     # END TODO 10
 
 
@@ -214,19 +365,24 @@ def switch_jerk(jerk, authority, window=0.5, dt=DT) -> dict:
 def fallback_plan(ep: Episode, prop) -> dict:
     """Bonus: a SLOW plan in the lane the car is in now, made at the current time (passes ``check_proposal``)."""
     # BEGIN BONUS fallback_plan
-    raise NotImplementedError("Bonus chưa làm")
+    return dict(action="SLOW", samples=["SLOW"], target_lane=ep.lane_now(), t_obs=ep.t, t_ready=ep.t)
     # END BONUS fallback_plan
 
 
 def blend_switch(prev, new, k, n) -> tuple:
     """Bonus: step ``k`` of ``n`` after a switch: ``a = k / n``, return ``(1 - a) * prev + a * new`` per component."""
     # BEGIN BONUS blend_switch
-    raise NotImplementedError("Bonus chưa làm")
+    a = k / n
+    return tuple((1 - a) * old + a * target for old, target in zip(prev, new))
     # END BONUS blend_switch
 
 
 def pre_window_labels(authority, window, dt=DT) -> list:
     """Bonus: ``True`` for the steps in ``[start - window, start)`` before every takeover segment start."""
     # BEGIN BONUS pre_window_labels
-    raise NotImplementedError("Bonus chưa làm")
+    labels = [False] * len(authority)
+    for start, _ in takeover_segments(authority):
+        left = max(0, start - math.floor(window / dt + 1e-9))
+        labels[left:start] = [True] * (start - left)
+    return labels
     # END BONUS pre_window_labels
